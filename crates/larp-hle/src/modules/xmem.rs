@@ -90,6 +90,25 @@ fn committed_private(reservations: &mut BTreeMap<usize, usize>) -> usize {
     total
 }
 
+/// Forgets the reservation at `base` (released by the title): from then on
+/// its addresses are not the title's, even if a later allocation of the
+/// same base and size takes them, which the walk could not tell apart.
+fn forget_reservation(base: usize) {
+    RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&base);
+}
+
+/// The title's `VirtualFree` (kernel32 and the memory API set): the host's,
+/// and a released reservation of the title's is forgotten
+/// ([`forget_reservation`]).
+extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    // SAFETY: the title's own arguments, to the host function of the same name.
+    let freed = unsafe { VirtualFree(address, size, kind) };
+    if freed != 0 && kind & MEM_RELEASE != 0 {
+        forget_reservation(address as usize);
+    }
+    freed
+}
+
 /// The title's own memory in use: what it committed of its `XMemVirtualAlloc`
 /// reservations, its `XMemAllocDefault` blocks and its physical pages. Walked
 /// again at most every 250 ms (the title asks often).
@@ -552,7 +571,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            if VirtualFree(address, 0, MEM_RELEASE) != 0 {
+                forget_reservation(address as usize);
+            }
             return;
         }
         let user = address.cast::<u8>();
@@ -1686,6 +1707,19 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// The title's releases of memory, to forget its reservations as they go
+/// (see [`title_virtual_free`]).
+pub(crate) fn release_module() -> HleModule {
+    HleModule {
+        name: "xmem release",
+        dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
+        exports: vec![crate::HleExport {
+            name: "VirtualFree",
+            address: title_virtual_free as *const () as usize,
+        }],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1742,6 +1776,33 @@ mod tests {
             // SAFETY: allocated above.
             assert_ne!(unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) }, 0);
         }
+    }
+
+    /// A reservation the title releases is forgotten at once, so another
+    /// allocation of exactly the same base and size is not counted (the
+    /// walk alone could not tell the two apart).
+    #[test]
+    fn title_memory_forgets_a_released_reservation_reused_whole() {
+        const SIZE: usize = 4 * MIB;
+        // SAFETY: a fresh reservation of our own, committed in full.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        // The title's import of it lands here, from kernel32 or the API set.
+        let ours = Some(title_virtual_free as *const () as usize);
+        assert_eq!(crate::registry::lookup("kernel32.dll", "VirtualFree"), ours);
+        assert_eq!(crate::registry::lookup("api-ms-win-core-memory-l1-1-0.dll", "VirtualFree"), ours);
+        RESERVATIONS.lock().unwrap().insert(base, SIZE);
+        assert_ne!(title_virtual_free(base as *mut c_void, 0, MEM_RELEASE), 0);
+        assert!(!RESERVATIONS.lock().unwrap().contains_key(&base), "forgotten at the release");
+        // The same base and size again, committed, not the title's.
+        // SAFETY: just released by us.
+        let again = unsafe { VirtualAlloc(base as *const c_void, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_eq!(again, base, "the released range could be taken again");
+        let mut reservations = RESERVATIONS.lock().unwrap().clone();
+        reservations.retain(|&at, _| at == base);
+        assert_eq!(committed_private(&mut reservations), 0);
+        // SAFETY: allocated above.
+        assert_ne!(unsafe { VirtualFree(again as *mut c_void, 0, MEM_RELEASE) }, 0);
     }
 
     /// `XMemAllocDefault` blocks count while they live.
