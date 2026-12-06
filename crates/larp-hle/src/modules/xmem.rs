@@ -1955,6 +1955,28 @@ mod tests {
         assert!(!RESERVATIONS.lock().unwrap().contains_key(&base));
     }
 
+    /// Physical pages count from their allocation to their release, a page
+    /// at a time, and a page released twice counts once.
+    #[test]
+    fn title_memory_counts_physical_pages_while_they_are_held() {
+        let before = PHYSICAL_BYTES.load(Ordering::Relaxed);
+        let mut count = 3usize;
+        let mut pages = [0usize; 3];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        assert_eq!(count, 3);
+        assert_eq!(PHYSICAL_BYTES.load(Ordering::Relaxed), before + 3 * PAGE);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert_eq!(PHYSICAL_BYTES.load(Ordering::Relaxed), before + PAGE);
+        // The first again (already released) and the last: only the last counts.
+        let again = [pages[0], pages[2]];
+        assert_eq!(XMemFreePhysicalPages(2, again.as_ptr()), 1);
+        assert_eq!(PHYSICAL_BYTES.load(Ordering::Relaxed), before);
+        // A failed allocation counts nothing.
+        let mut none = 0usize;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut none, pages.as_mut_ptr()), 0);
+        assert_eq!(PHYSICAL_BYTES.load(Ordering::Relaxed), before);
+    }
+
     /// `XMemAllocDefault` blocks count while they live.
     #[test]
     fn title_memory_counts_default_allocator_blocks() {
