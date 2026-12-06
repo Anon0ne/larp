@@ -1,7 +1,7 @@
 //! `larp zip-logs`: bundles the latest logs and settings into a single `.zip`
 //! with the Windows username stripped out for safe bug reporting.
 
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -67,8 +67,28 @@ fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &
     }
 }
 
+/// Chooses a fresh archive name without replacing an earlier diagnostic bundle.
+fn next_zip_path(out_dir: &Path, stamp: u64) -> PathBuf {
+    let first = out_dir.join(format!("larp-logs-{stamp}.zip"));
+    if !first.exists() {
+        return first;
+    }
+    for suffix in 1u64.. {
+        let candidate = out_dir.join(format!("larp-logs-{stamp}-{suffix}.zip"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("the finite directory cannot contain every u64 suffix")
+}
+
 fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
-    let mut f = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
+    // create_new closes the race between choosing a free name and creating it.
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .with_context(|| format!("creating {}", dest.display()))?;
     let mut central = Vec::new();
     let mut offset = 0u32;
 
@@ -231,7 +251,7 @@ pub fn run() -> Result<()> {
     } else {
         root.to_path_buf()
     };
-    let zip_path = out_dir.join(format!("larp-logs-{stamp}.zip"));
+    let zip_path = next_zip_path(&out_dir, stamp);
     write_zip(&zip_path, &entries)?;
 
     for (name, _) in &entries {
@@ -240,9 +260,53 @@ pub fn run() -> Result<()> {
     if entries.is_empty() {
         println!("No log files found yet.");
     }
-    let kb = fs::metadata(&zip_path).map_or(0, |m| m.len()).div_ceil(1024);
-    println!("Logs zipped ({kb} KB, Windows username stripped): {}", zip_path.display());
+    let kb = fs::metadata(&zip_path)
+        .map_or(0, |m| m.len())
+        .div_ceil(1024);
+    println!(
+        "Logs zipped ({kb} KB, Windows username stripped): {}",
+        zip_path.display()
+    );
     Ok(())
+}
+
+#[cfg(test)]
+mod zip_path_tests {
+    use super::{next_zip_path, write_zip};
+
+    #[test]
+    fn zip_path_uses_a_suffix_instead_of_replacing_an_existing_archive() {
+        let dir = std::env::temp_dir().join(format!("larp-zip-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let first = next_zip_path(&dir, 42);
+        assert_eq!(first.file_name().unwrap(), "larp-logs-42.zip");
+        std::fs::write(&first, b"keep this archive").unwrap();
+
+        let second = next_zip_path(&dir, 42);
+        assert_eq!(second.file_name().unwrap(), "larp-logs-42-1.zip");
+        std::fs::write(&second, b"keep this archive too").unwrap();
+
+        let third = next_zip_path(&dir, 42);
+        assert_eq!(third.file_name().unwrap(), "larp-logs-42-2.zip");
+        assert_eq!(std::fs::read(&first).unwrap(), b"keep this archive");
+        assert_eq!(std::fs::read(&second).unwrap(), b"keep this archive too");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_zip_never_truncates_an_existing_archive() {
+        let dir = std::env::temp_dir().join(format!("larp-zip-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("existing.zip");
+        std::fs::write(&dest, b"keep this archive").unwrap();
+
+        assert!(write_zip(&dest, &[]).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep this archive");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]
