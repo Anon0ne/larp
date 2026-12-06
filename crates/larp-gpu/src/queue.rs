@@ -1314,9 +1314,11 @@ mod tests {
         assert_eq!(suspend(std::ptr::null_mut()), S_OK);
         assert!(asked.elapsed() >= LANDING, "suspend returned while a flight was still landing");
         landed.join().unwrap();
-        // Nothing in the air: it returns at once.
+        // Nothing in the air: it does not wait (a wait with nothing to land
+        // would never end, so a loose bound tells; a tight one could fail
+        // on a busy machine).
         let asked = Instant::now();
         assert_eq!(suspend(std::ptr::null_mut()), S_OK);
-        assert!(asked.elapsed() < LANDING);
+        assert!(asked.elapsed() < Duration::from_secs(2));
     }
 }

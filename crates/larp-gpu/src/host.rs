@@ -5877,7 +5877,9 @@ pub(crate) fn settle_for_suspend() {
 }
 
 /// For tests: marks the line as being landed (a settle then waits), or
-/// done and tells the waiters, as the thread that lands flights does.
+/// done and tells the waiters, as the thread that lands flights does. The
+/// line is the process's: a settle in another test running meanwhile waits
+/// with it, for no longer than the landing lasts.
 #[cfg(test)]
 pub(crate) fn set_line_landing(landing: bool) {
     line().settling = landing;
