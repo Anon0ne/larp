@@ -45,7 +45,17 @@ static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
 /// Reservations made by `XMemVirtualAlloc` (not placeholders), by base:
 /// their size. Their committed private pages are the title's.
-static RESERVATIONS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+/// Each with a number of its own ([`NEXT_RESERVATION`]), so a walk of a
+/// copy ([`title_used`]) forgets only the reservation it found released,
+/// not a new one made at the same base meanwhile.
+static RESERVATIONS: Mutex<BTreeMap<usize, (usize, u64)>> = Mutex::new(BTreeMap::new());
+static NEXT_RESERVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records a reservation of the title's at `base`.
+fn record_reservation(base: usize, size: usize) {
+    let number = NEXT_RESERVATION.fetch_add(1, Ordering::Relaxed);
+    RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(base, (size, number));
+}
 /// Bytes of `XMemAllocDefault` blocks not freed yet (outside 32-bit
 /// memory, which is a reservation above).
 static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -109,6 +119,18 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     freed
 }
 
+/// Forgets the reservations of `recorded` (a copy) that the walk dropped
+/// from `walked`, each only if it is still the one copied: one recorded
+/// since at the same base has another number and stays.
+fn forget_walked_out(recorded: &[(usize, (usize, u64))], walked: &BTreeMap<usize, usize>) {
+    let mut live = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    for (base, entry) in recorded {
+        if !walked.contains_key(base) && live.get(base) == Some(entry) {
+            live.remove(base);
+        }
+    }
+}
+
 /// The title's own memory in use: what it committed of its `XMemVirtualAlloc`
 /// reservations, its `XMemAllocDefault` blocks and its physical pages. Walked
 /// again at most every 250 ms (the title asks often).
@@ -121,7 +143,20 @@ fn title_used() -> usize {
     {
         return used;
     }
-    let private = committed_private(&mut RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()));
+    // A copy is walked, so recording a reservation (`XMemVirtualAlloc`)
+    // never waits for the walk; the lock is taken again only to forget the
+    // reservations found released.
+    let recorded: Vec<(usize, (usize, u64))> = RESERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(&base, &entry)| (base, entry))
+        .collect();
+    let mut walked: BTreeMap<usize, usize> = recorded.iter().map(|&(base, (size, _))| (base, size)).collect();
+    let private = committed_private(&mut walked);
+    if walked.len() < recorded.len() {
+        forget_walked_out(&recorded, &walked);
+    }
     let used = private + HEAP_BYTES.load(Ordering::Relaxed) + PHYSICAL_BYTES.load(Ordering::Relaxed);
     *last = Some((Instant::now(), used));
     used
@@ -357,7 +392,7 @@ pub extern "system" fn XMemVirtualAlloc(
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
         // A new reservation of the title's (a commit inside one is in it).
         if kind & MEM_RESERVE != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
-            RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(at as usize, size);
+            record_reservation(at as usize, size);
         }
     }
     if on_demand && !at.is_null() {
@@ -1636,18 +1671,21 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // believes it is far over its limit. The title's own memory
     // ([`title_used`]) is told with `LARP_TITLE_MEMORY=title`; both are
     // logged, to compare.
-    let own = title_used();
-    let process = counters.PagefileUsage;
-    let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: if report_title_memory() { own } else { process },
-        gpu_optimal_limit: gpu_optimal,
-        ..Default::default()
-    };
     // What the title is told, logged at the first asking and at every 1,024th.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
-    if asked.is_multiple_of(1024) {
+    let logged = asked.is_multiple_of(1024);
+    // The title's own figure only when it is told or logged: otherwise the
+    // walk would run for nothing.
+    let own = (report_title_memory() || logged).then(title_used);
+    let process = counters.PagefileUsage;
+    let stats = WorkingSet {
+        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
+        title_used: own.filter(|_| report_title_memory()).unwrap_or(process),
+        gpu_optimal_limit: gpu_optimal,
+        ..Default::default()
+    };
+    if let Some(own) = own.filter(|_| logged) {
         tracing::info!(
             asked = asked + 1,
             which = _which,
@@ -1791,18 +1829,50 @@ mod tests {
         let ours = Some(title_virtual_free as *const () as usize);
         assert_eq!(crate::registry::lookup("kernel32.dll", "VirtualFree"), ours);
         assert_eq!(crate::registry::lookup("api-ms-win-core-memory-l1-1-0.dll", "VirtualFree"), ours);
-        RESERVATIONS.lock().unwrap().insert(base, SIZE);
+        record_reservation(base, SIZE);
         assert_ne!(title_virtual_free(base as *mut c_void, 0, MEM_RELEASE), 0);
         assert!(!RESERVATIONS.lock().unwrap().contains_key(&base), "forgotten at the release");
         // The same base and size again, committed, not the title's.
         // SAFETY: just released by us.
         let again = unsafe { VirtualAlloc(base as *const c_void, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_eq!(again, base, "the released range could be taken again");
-        let mut reservations = RESERVATIONS.lock().unwrap().clone();
-        reservations.retain(|&at, _| at == base);
+        let mut reservations: BTreeMap<usize, usize> = RESERVATIONS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&(&at, _)| at == base)
+            .map(|(&at, &(size, _))| (at, size))
+            .collect();
         assert_eq!(committed_private(&mut reservations), 0);
         // SAFETY: allocated above.
         assert_ne!(unsafe { VirtualFree(again as *mut c_void, 0, MEM_RELEASE) }, 0);
+    }
+
+    /// The walk of a copy forgets a reservation found released, but not a
+    /// new one recorded at the same base meanwhile (another number).
+    #[test]
+    fn title_memory_walk_forgets_released_but_keeps_one_recorded_since() {
+        const SIZE: usize = 4 * MIB;
+        // SAFETY: a fresh reservation of our own, released at once.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        assert_ne!(unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }, 0);
+        record_reservation(base, SIZE);
+        let first = RESERVATIONS.lock().unwrap()[&base];
+        // The walk's copy, and its finding: released.
+        let recorded = [(base, first)];
+        let mut walked = BTreeMap::from([(base, SIZE)]);
+        assert_eq!(committed_private(&mut walked), 0);
+        assert!(walked.is_empty());
+        // Meanwhile the title made it again.
+        record_reservation(base, SIZE);
+        let second = RESERVATIONS.lock().unwrap()[&base];
+        assert_ne!(first, second);
+        forget_walked_out(&recorded, &walked);
+        assert_eq!(RESERVATIONS.lock().unwrap().get(&base), Some(&second), "the newer one stays");
+        // Without one made since, the released one is forgotten.
+        forget_walked_out(&[(base, second)], &walked);
+        assert!(!RESERVATIONS.lock().unwrap().contains_key(&base));
     }
 
     /// `XMemAllocDefault` blocks count while they live.
