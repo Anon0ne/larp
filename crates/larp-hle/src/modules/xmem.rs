@@ -53,13 +53,20 @@ static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// The committed private bytes of `reservations`; a reservation found
-/// released (free, or another allocation's) is forgotten.
+/// released is forgotten and counts nothing.
+///
+/// A live reservation is one allocation: every region in its span is
+/// reserved or committed and has its base as `AllocationBase`. So a region
+/// anywhere in the span that is free or belongs to another allocation means
+/// it was released (and the span perhaps reused, in part, by memory that
+/// is not the title's), checked on every region, not only the first.
 fn committed_private(reservations: &mut BTreeMap<usize, usize>) -> usize {
     use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_PRIVATE, VirtualQuery};
     let mut total = 0;
     reservations.retain(|&base, &mut size| {
         let end = base.saturating_add(size);
         let mut at = base;
+        let mut committed = 0;
         while at < end {
             // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -68,15 +75,16 @@ fn committed_private(reservations: &mut BTreeMap<usize, usize>) -> usize {
             if !known || info.RegionSize == 0 {
                 break;
             }
-            if at == base && (info.State == MEM_FREE || info.AllocationBase as usize != base) {
+            if info.State == MEM_FREE || info.AllocationBase as usize != base {
                 return false;
             }
             let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
             if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
-                total += next - at;
+                committed += next - at;
             }
             at = next;
         }
+        total += committed;
         true
     });
     total
@@ -1703,6 +1711,37 @@ mod tests {
         assert_ne!(unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }, 0);
         assert_eq!(committed_private(&mut reservations), 0);
         assert!(reservations.is_empty(), "a released reservation is forgotten");
+    }
+
+    /// A reservation released and its base reused by a smaller allocation,
+    /// with another allocation right after it, is forgotten: the walk never
+    /// counts memory of another allocation.
+    #[test]
+    fn title_memory_forgets_a_reservation_whose_base_is_reused_smaller() {
+        const SIZE: usize = 4 * MIB;
+        const SMALL: usize = 64 << 10;
+        // SAFETY: a fresh reservation of our own, committed in full.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let mut reservations = BTreeMap::from([(base, SIZE)]);
+        assert_eq!(committed_private(&mut reservations), SIZE);
+        // SAFETY: our reservation, released whole.
+        assert_ne!(unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }, 0);
+        // The same base again, smaller, and a separate allocation after it
+        // (both committed, neither the title's reservation).
+        let mut reused = Vec::new();
+        for at in [base, base + SMALL] {
+            // SAFETY: just released by us; 64 KiB aligned.
+            let got = unsafe { VirtualAlloc(at as *const c_void, SMALL, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+            assert_eq!(got, at, "the released range could be taken again");
+            reused.push(got);
+        }
+        assert_eq!(committed_private(&mut reservations), 0, "nothing of another allocation is counted");
+        assert!(reservations.is_empty(), "the stale reservation is forgotten");
+        for at in reused {
+            // SAFETY: allocated above.
+            assert_ne!(unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) }, 0);
+        }
     }
 
     /// `XMemAllocDefault` blocks count while they live.
