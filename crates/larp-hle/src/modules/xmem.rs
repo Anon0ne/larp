@@ -1785,6 +1785,14 @@ pub(crate) fn release_module() -> HleModule {
 mod tests {
     use super::*;
 
+    /// Held by the tests that release memory and expect its addresses to
+    /// stay as they left them: run side by side, one could take the
+    /// addresses another just released.
+    fn addresses() -> std::sync::MutexGuard<'static, ()> {
+        static ADDRESSES: Mutex<()> = Mutex::new(());
+        ADDRESSES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A complete walk's total.
     fn walk(reservations: &mut BTreeMap<usize, usize>) -> usize {
         committed_private(reservations).expect("a complete walk")
@@ -1828,6 +1836,7 @@ mod tests {
     /// released.
     #[test]
     fn title_memory_counts_committed_pages_of_its_reservations() {
+        let _addresses = addresses();
         const SIZE: usize = 4 * MIB;
         // SAFETY: a fresh reservation of our own.
         let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
@@ -1852,6 +1861,7 @@ mod tests {
     /// counts memory of another allocation.
     #[test]
     fn title_memory_forgets_a_reservation_whose_base_is_reused_smaller() {
+        let _addresses = addresses();
         const SIZE: usize = 4 * MIB;
         const SMALL: usize = 64 << 10;
         // SAFETY: a fresh reservation of our own, committed in full.
@@ -1883,6 +1893,7 @@ mod tests {
     /// walk alone could not tell the two apart).
     #[test]
     fn title_memory_forgets_a_released_reservation_reused_whole() {
+        let _addresses = addresses();
         const SIZE: usize = 4 * MIB;
         // SAFETY: a fresh reservation of our own, committed in full.
         let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
@@ -1914,18 +1925,25 @@ mod tests {
     /// new one recorded at the same base meanwhile (another number).
     #[test]
     fn title_memory_walk_forgets_released_but_keeps_one_recorded_since() {
+        use windows_sys::Win32::System::Memory::MEM_FREE;
         const SIZE: usize = 4 * MIB;
-        // SAFETY: a fresh reservation of our own, released at once.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
-        assert_ne!(base, 0);
-        assert_ne!(unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }, 0);
+        // An address no test allocates; the walk is told it is free.
+        let base = 0x7e_0000_0000;
         record_reservation(base, SIZE);
         let first = RESERVATIONS.lock().unwrap()[&base];
         // The walk's copy, and its finding: released.
         let recorded = [(base, first)];
         let mut walked = BTreeMap::from([(base, SIZE)]);
-        assert_eq!(walk(&mut walked), 0);
-        assert!(walked.is_empty());
+        let free = |at: usize| {
+            // SAFETY: plain data.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BaseAddress = at as *mut c_void;
+            info.RegionSize = SIZE;
+            info.State = MEM_FREE;
+            Some(info)
+        };
+        assert_eq!(committed_private_with(&mut walked, free), Some(0));
+        assert!(walked.is_empty(), "found released");
         // Meanwhile the title made it again.
         record_reservation(base, SIZE);
         let second = RESERVATIONS.lock().unwrap()[&base];
