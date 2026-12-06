@@ -2,7 +2,7 @@
 //! with the Windows username stripped out for safe bug reporting.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -155,6 +155,34 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     Ok(())
 }
 
+/// Writes an archive without losing a name if another collector wins the race.
+fn write_zip_unique(out_dir: &Path, stamp: u64, entries: &[(String, Vec<u8>)]) -> Result<PathBuf> {
+    write_zip_unique_with(out_dir, stamp, entries, write_zip)
+}
+
+fn write_zip_unique_with(
+    out_dir: &Path,
+    stamp: u64,
+    entries: &[(String, Vec<u8>)],
+    mut write: impl FnMut(&Path, &[(String, Vec<u8>)]) -> Result<()>,
+) -> Result<PathBuf> {
+    loop {
+        let dest = next_zip_path(out_dir, stamp);
+        match write(&dest, entries) {
+            Ok(()) => return Ok(dest),
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|io_error| io_error.kind() == io::ErrorKind::AlreadyExists)
+                }) =>
+            {
+                // Another process created this candidate after next_zip_path checked it.
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 /// The controls file larp reads, the first of its places that is a file,
 /// in the order `gameinput::mouse` tries them: `LARP_CONTROLS_INI`
 /// (`explicit`, trimmed), `<root>\controls.ini`,
@@ -251,8 +279,7 @@ pub fn run() -> Result<()> {
     } else {
         root.to_path_buf()
     };
-    let zip_path = next_zip_path(&out_dir, stamp);
-    write_zip(&zip_path, &entries)?;
+    let zip_path = write_zip_unique(&out_dir, stamp, &entries)?;
 
     for (name, _) in &entries {
         println!("in the zip: {name}");
@@ -272,7 +299,7 @@ pub fn run() -> Result<()> {
 
 #[cfg(test)]
 mod zip_path_tests {
-    use super::{next_zip_path, write_zip};
+    use super::{next_zip_path, write_zip, write_zip_unique, write_zip_unique_with};
 
     #[test]
     fn zip_path_uses_a_suffix_instead_of_replacing_an_existing_archive() {
@@ -292,6 +319,48 @@ mod zip_path_tests {
         assert_eq!(third.file_name().unwrap(), "larp-logs-42-2.zip");
         assert_eq!(std::fs::read(&first).unwrap(), b"keep this archive");
         assert_eq!(std::fs::read(&second).unwrap(), b"keep this archive too");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unique_writer_skips_names_claimed_before_it_starts() {
+        let dir = std::env::temp_dir().join(format!("larp-zip-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("larp-logs-42.zip");
+        let second = dir.join("larp-logs-42-1.zip");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+
+        let path = write_zip_unique(&dir, 42, &[]).unwrap();
+        assert_eq!(path.file_name().unwrap(), "larp-logs-42-2.zip");
+        assert_eq!(std::fs::read(first).unwrap(), b"first");
+        assert_eq!(std::fs::read(second).unwrap(), b"second");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unique_writer_retries_when_another_process_claims_the_name() {
+        let dir = std::env::temp_dir().join(format!("larp-zip-race-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut attempts = 0;
+        let path = write_zip_unique_with(&dir, 42, &[], |dest, entries| {
+            attempts += 1;
+            if attempts == 1 {
+                std::fs::write(dest, b"created by racing process").unwrap();
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+            }
+            write_zip(dest, entries)
+        })
+        .unwrap();
+
+        assert_eq!(attempts, 2);
+        assert_eq!(path.file_name().unwrap(), "larp-logs-42-1.zip");
+        assert_eq!(
+            std::fs::read(dir.join("larp-logs-42.zip")).unwrap(),
+            b"created by racing process"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
