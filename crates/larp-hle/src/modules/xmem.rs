@@ -70,21 +70,38 @@ static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// anywhere in the span that is free or belongs to another allocation means
 /// it was released (and the span perhaps reused, in part, by memory that
 /// is not the title's), checked on every region, not only the first.
-fn committed_private(reservations: &mut BTreeMap<usize, usize>) -> usize {
-    use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_PRIVATE, VirtualQuery};
+///
+/// `None` when a query failed partway (the host answered nothing, or a region
+/// of no size): a partial total would under-count, so none is given; the
+/// reservation is kept, to be walked again.
+fn committed_private(reservations: &mut BTreeMap<usize, usize>) -> Option<usize> {
+    committed_private_with(reservations, |at| {
+        use windows_sys::Win32::System::Memory::VirtualQuery;
+        // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries our own address space into `info`.
+        let known = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+        known.then_some(info)
+    })
+}
+
+/// [`committed_private`] with the region at an address told by `query`.
+fn committed_private_with(
+    reservations: &mut BTreeMap<usize, usize>,
+    mut query: impl FnMut(usize) -> Option<MEMORY_BASIC_INFORMATION>,
+) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_PRIVATE};
     let mut total = 0;
+    let mut complete = true;
     reservations.retain(|&base, &mut size| {
         let end = base.saturating_add(size);
         let mut at = base;
         let mut committed = 0;
         while at < end {
-            // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
-            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-            // SAFETY: queries our own address space into `info`.
-            let known = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
-            if !known || info.RegionSize == 0 {
+            let Some(info) = query(at).filter(|info| info.RegionSize != 0) else {
+                complete = false;
                 break;
-            }
+            };
             if info.State == MEM_FREE || info.AllocationBase as usize != base {
                 return false;
             }
@@ -97,7 +114,7 @@ fn committed_private(reservations: &mut BTreeMap<usize, usize>) -> usize {
         total += committed;
         true
     });
-    total
+    complete.then_some(total)
 }
 
 /// Forgets the reservation at `base` (released by the title): from then on
@@ -133,15 +150,17 @@ fn forget_walked_out(recorded: &[(usize, (usize, u64))], walked: &BTreeMap<usize
 
 /// The title's own memory in use: what it committed of its `XMemVirtualAlloc`
 /// reservations, its `XMemAllocDefault` blocks and its physical pages. Walked
-/// again at most every 250 ms (the title asks often).
-fn title_used() -> usize {
+/// again at most every 250 ms (the title asks often). When a walk is not
+/// complete ([`committed_private`]) the last complete figure stands, and is
+/// walked for again at the next asking; `None` before there is one.
+fn title_used() -> Option<usize> {
     use std::time::{Duration, Instant};
     static LAST: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, used)) = *last
         && at.elapsed() < Duration::from_millis(250)
     {
-        return used;
+        return Some(used);
     }
     // A copy is walked, so recording a reservation (`XMemVirtualAlloc`)
     // never waits for the walk; the lock is taken again only to forget the
@@ -154,12 +173,16 @@ fn title_used() -> usize {
         .collect();
     let mut walked: BTreeMap<usize, usize> = recorded.iter().map(|&(base, (size, _))| (base, size)).collect();
     let private = committed_private(&mut walked);
+    // Those found released are released, complete walk or not.
     if walked.len() < recorded.len() {
         forget_walked_out(&recorded, &walked);
     }
+    let Some(private) = private else {
+        return last.map(|(_, used)| used);
+    };
     let used = private + HEAP_BYTES.load(Ordering::Relaxed) + PHYSICAL_BYTES.load(Ordering::Relaxed);
     *last = Some((Instant::now(), used));
-    used
+    Some(used)
 }
 
 /// `LARP_TITLE_MEMORY=title`: tell the title its own memory as what it uses
@@ -1677,7 +1700,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     let logged = asked.is_multiple_of(1024);
     // The title's own figure only when it is told or logged: otherwise the
     // walk would run for nothing.
-    let own = (report_title_memory() || logged).then(title_used);
+    let own = (report_title_memory() || logged).then(title_used).flatten();
     let process = counters.PagefileUsage;
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
@@ -1685,13 +1708,13 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
-    if let Some(own) = own.filter(|_| logged) {
+    if logged {
         tracing::info!(
             asked = asked + 1,
             which = _which,
             limit_mb = stats.title_limit >> 20,
             told_mb = stats.title_used >> 20,
-            title_mb = own >> 20,
+            title_mb = ?own.map(|own| own >> 20),
             process_mb = process >> 20,
             "title memory: the title asked how much it uses"
         );
@@ -1762,6 +1785,45 @@ pub(crate) fn release_module() -> HleModule {
 mod tests {
     use super::*;
 
+    /// A complete walk's total.
+    fn walk(reservations: &mut BTreeMap<usize, usize>) -> usize {
+        committed_private(reservations).expect("a complete walk")
+    }
+
+    /// A query that fails partway gives no total, and the reservation is
+    /// kept to be walked again; one that answers every region gives one.
+    #[test]
+    fn title_memory_walk_with_a_failed_query_gives_no_total() {
+        use windows_sys::Win32::System::Memory::MEM_PRIVATE;
+        const BASE: usize = 0x10_0000_0000;
+        let region = |at: usize, size: usize| {
+            // SAFETY: plain data.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BaseAddress = at as *mut c_void;
+            info.AllocationBase = BASE as *mut c_void;
+            info.RegionSize = size;
+            info.State = MEM_COMMIT;
+            info.Type = MEM_PRIVATE;
+            info
+        };
+        let mut reservations = BTreeMap::from([(BASE, 4 * MIB)]);
+        // The first 1 MiB answered, then nothing.
+        let mut asked = 0;
+        let total = committed_private_with(&mut reservations, |at| {
+            asked += 1;
+            (at == BASE).then(|| region(at, MIB))
+        });
+        assert_eq!(total, None, "a partial total is not given");
+        assert_eq!(asked, 2);
+        assert!(reservations.contains_key(&BASE), "kept, to be walked again");
+        // A region of no size is no answer either.
+        let total = committed_private_with(&mut reservations, |at| Some(region(at, if at == BASE { MIB } else { 0 })));
+        assert_eq!(total, None);
+        // Every region answered: the whole.
+        let total = committed_private_with(&mut reservations, |at| Some(region(at, MIB)));
+        assert_eq!(total, Some(4 * MIB));
+    }
+
     /// A reservation counts what is committed of it, and is forgotten once
     /// released.
     #[test]
@@ -1771,17 +1833,17 @@ mod tests {
         let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
         assert_ne!(base, 0);
         let mut reservations = BTreeMap::from([(base, SIZE)]);
-        assert_eq!(committed_private(&mut reservations), 0, "reserved only");
+        assert_eq!(walk(&mut reservations), 0, "reserved only");
         // Two separate committed ranges: 64 KiB at the start, 1 MiB at 2 MiB.
         for (at, len) in [(base, 64 << 10), (base + 2 * MIB, MIB)] {
             // SAFETY: inside the reservation.
             assert!(!unsafe { VirtualAlloc(at as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null());
         }
-        assert_eq!(committed_private(&mut reservations), (64 << 10) + MIB);
+        assert_eq!(walk(&mut reservations), (64 << 10) + MIB);
         assert_eq!(reservations.len(), 1);
         // SAFETY: our reservation, released whole.
         assert_ne!(unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }, 0);
-        assert_eq!(committed_private(&mut reservations), 0);
+        assert_eq!(walk(&mut reservations), 0);
         assert!(reservations.is_empty(), "a released reservation is forgotten");
     }
 
@@ -1796,7 +1858,7 @@ mod tests {
         let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(base, 0);
         let mut reservations = BTreeMap::from([(base, SIZE)]);
-        assert_eq!(committed_private(&mut reservations), SIZE);
+        assert_eq!(walk(&mut reservations), SIZE);
         // SAFETY: our reservation, released whole.
         assert_ne!(unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }, 0);
         // The same base again, smaller, and a separate allocation after it
@@ -1808,7 +1870,7 @@ mod tests {
             assert_eq!(got, at, "the released range could be taken again");
             reused.push(got);
         }
-        assert_eq!(committed_private(&mut reservations), 0, "nothing of another allocation is counted");
+        assert_eq!(walk(&mut reservations), 0, "nothing of another allocation is counted");
         assert!(reservations.is_empty(), "the stale reservation is forgotten");
         for at in reused {
             // SAFETY: allocated above.
@@ -1843,7 +1905,7 @@ mod tests {
             .filter(|&(&at, _)| at == base)
             .map(|(&at, &(size, _))| (at, size))
             .collect();
-        assert_eq!(committed_private(&mut reservations), 0);
+        assert_eq!(walk(&mut reservations), 0);
         // SAFETY: allocated above.
         assert_ne!(unsafe { VirtualFree(again as *mut c_void, 0, MEM_RELEASE) }, 0);
     }
@@ -1862,7 +1924,7 @@ mod tests {
         // The walk's copy, and its finding: released.
         let recorded = [(base, first)];
         let mut walked = BTreeMap::from([(base, SIZE)]);
-        assert_eq!(committed_private(&mut walked), 0);
+        assert_eq!(walk(&mut walked), 0);
         assert!(walked.is_empty());
         // Meanwhile the title made it again.
         record_reservation(base, SIZE);
