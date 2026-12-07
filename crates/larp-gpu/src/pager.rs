@@ -1034,6 +1034,45 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
+/// Hand-outs refused for the budget since the start, and the count at
+/// which [`starved_said`] speaks next.
+static STARVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Hand-outs the title asked for and was refused because the pool stood at
+/// its budget, `refused` of them since the last frame line: said as a
+/// warning at the first and then each time the total doubles, in every
+/// build. The debug line counts them too, but a lowered budget
+/// (`--stream-budget`) that is too small shows first as a refused hand-out
+/// the title may not survive, and a player reads only warnings.
+fn starved_said(refused: u64) {
+    if refused == 0 {
+        return;
+    }
+    let total = STARVED[0].fetch_add(refused, Relaxed) + refused;
+    let next = STARVED[1].load(Relaxed);
+    if total < next.max(1) || STARVED[1].compare_exchange(next, total.saturating_mul(2), Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let t = title();
+    // SAFETY: the title's counters, eight bytes each in its image; read
+    // without its lock, for the log.
+    let (used, budget) =
+        unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
+    let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let hint = if asked != 0 && asked >= budget {
+        "stream_budget in options.ini (--stream-budget) set it: raise it or set it to default if the game crashes or textures stay blurry"
+    } else {
+        "the game's own budget"
+    };
+    tracing::warn!(
+        refused_since_start = total,
+        used_mb = used >> 20,
+        budget_mb = budget >> 20,
+        "streamed memory full: the game asked for streamed memory and was refused, the pool at its budget ({hint}) \
+         (said at the first and each time the count doubles)"
+    );
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
@@ -1041,6 +1080,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
+    starved_said((c[REFUSED_BUDGET] * frames).round() as u64);
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }

@@ -2994,6 +2994,7 @@ impl State {
             .then(|| crate::descriptor::host::memo_scope(std::ptr::from_ref(list) as usize));
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
+        let z = larp_tracy::zone_fine!("bind: card zone mark, heaps, root signature, pipeline");
         if list.pass_state_left() {
             self.set_again(list);
         }
@@ -3051,7 +3052,9 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        drop(z);
         for stage in &p.stages {
+            let z = larp_tracy::zone_fine!("bind: stage checks");
             let t = stage.translated();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
@@ -3080,6 +3083,8 @@ impl State {
             crate::nullviews::begin();
             // A stage that reads a view descriptor through a table reads
             // its view tables through lists (`t<SLOT_TABLES>`).
+            drop(z);
+            let z = larp_tracy::zone_fine!("bind: tables (lists or samplers)");
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
@@ -3109,6 +3114,8 @@ impl State {
                 );
                 return false;
             }
+            drop(z);
+            let z = larp_tracy::zone_fine!("bind: memory by address");
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = t.stores;
@@ -3126,6 +3133,8 @@ impl State {
             } else {
                 None
             };
+            drop(z);
+            let z = larp_tracy::zone_fine!("bind: user data");
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
@@ -3156,6 +3165,8 @@ impl State {
                 self.scratch.values = values;
             }
             self.scratch.made = made;
+            drop(z);
+            let z = larp_tracy::zone_fine!("bind: root views (CBV, SRV)");
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -3250,6 +3261,8 @@ impl State {
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
+            drop(z);
+            let _z = larp_tracy::zone_fine!("bind: root UAVs");
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
@@ -4994,6 +5007,7 @@ impl State {
         // Live from here, before any look at a staged view
         // (`crate::descriptor::stage::Live`): what the lists name and made
         // readable stands while the state stays live.
+        let zb = larp_tracy::zone_fine!("lists: begin (live, counts)");
         let live = self.live.begin();
         self.seen.begin(list, live);
         // The counts the lists stand under, before any record's slot is
@@ -5011,6 +5025,7 @@ impl State {
                 objects: self.seen.objects_emptied,
             }
         };
+        drop(zb);
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
@@ -5076,12 +5091,16 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            let stood = {
+                let _z = larp_tracy::zone_fine!("lists: stand (a table's list found or built)");
+                self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built)
+            };
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
+            let zt = larp_tracy::zone_fine!("lists: twins and slot views");
             let twins = if table_plan.half_dwords.is_empty() {
                 Vec::new()
             } else {
@@ -5101,9 +5120,11 @@ impl State {
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
+            drop(zt);
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
+                let _z = larp_tracy::zone_fine!("lists: a stage's own list (twins, slot views, past the end)");
                 if reach > built.count {
                     once!(
                         slot,
@@ -5173,6 +5194,7 @@ impl State {
             starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
         }
         // The stage's own lists, together.
+        let zp = larp_tracy::zone_fine!("lists: put and gather in one chunk");
         if !words.is_empty() {
             let (chunk, offset) = self.put(list, heap_key, host, words)?;
             for p in starts.iter_mut() {
@@ -5228,6 +5250,7 @@ impl State {
                 crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
             }
         }
+        drop(zp);
         let view = match self.list_views.get(&(heap_key, target)) {
             Some(&view) if starts.iter().all(|p| p.chunk == target) => view,
             _ => {
@@ -5274,6 +5297,7 @@ impl State {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
         };
+        let _z = larp_tracy::zone_fine!("stand: check");
         let stands = built.made
             && built.part == self.part
             && built.list == list.id()
@@ -5284,6 +5308,12 @@ impl State {
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
+        drop(_z);
+        let _z = if stands {
+            larp_tracy::zone_fine!("stand: standing list (owed work)")
+        } else {
+            larp_tracy::zone_fine!("stand: list built")
+        };
         if !stands {
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new

@@ -497,6 +497,53 @@ const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
 
+/// When each mouse button (left, right, middle, X1, X2: the `MB_` bits in
+/// order) last went down by its window message (µs, `super::now`).
+static BUTTON_DOWN_AT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// A button down longer than this is checked against the mouse itself.
+const BUTTON_STUCK_US: u64 = 150_000;
+
+/// Notes `bit` down from its window message.
+fn button_down(bit: u32) {
+    BUTTON_DOWN_AT[bit.trailing_zeros() as usize].store(super::now(), Ordering::Relaxed);
+    MOUSE_BUTTONS.fetch_or(bit, Ordering::Relaxed);
+}
+
+/// Lets go of the buttons held by their window messages for a while that
+/// the mouse itself has up: a button's up message goes to the window under
+/// the cursor, and when the cursor got out of the game's window that is
+/// another, so the button stayed held (a left or right click stuck on).
+/// Only after [`BUTTON_STUCK_US`], so a click whose up message has not come
+/// yet still reaches the title.
+#[cfg(windows)]
+fn release_buttons_let_go() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    let held = MOUSE_BUTTONS.load(Ordering::Relaxed);
+    if held == 0 {
+        return;
+    }
+    let now = super::now();
+    // (`GetAsyncKeyState` reads the physical buttons; the window messages
+    // are the logical ones, left and right swapped by that setting.)
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    for (bit, vk) in [
+        (MB_LEFT, if swapped { 0x02 } else { 0x01 }),
+        (MB_RIGHT, if swapped { 0x01 } else { 0x02 }),
+        (MB_MIDDLE, 0x04),
+        (MB_X1, 0x05),
+        (MB_X2, 0x06),
+    ] {
+        if held & bit != 0
+            && now.saturating_sub(BUTTON_DOWN_AT[bit.trailing_zeros() as usize].load(Ordering::Relaxed))
+                > BUTTON_STUCK_US
+            && unsafe { GetAsyncKeyState(vk) } >= 0
+        {
+            MOUSE_BUTTONS.fetch_and(!bit, Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Bindings {
     // Map of virtual key code -> button bit
@@ -2046,6 +2093,63 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     }
 }
 
+/// The 1x1 clip at the window's client centre on screen: where a captured
+/// cursor is kept ([`clip_cursor_to_client_center`]).
+#[cfg(windows)]
+fn centre_clip(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<windows_sys::Win32::Foundation::RECT> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut rc = RECT::default();
+    // SAFETY: plain calls on the title's window with local out values.
+    unsafe {
+        if GetClientRect(hwnd, &mut rc) == 0 || rc.right <= rc.left || rc.bottom <= rc.top {
+            return None;
+        }
+        let mut c = POINT { x: (rc.left + rc.right) / 2, y: (rc.top + rc.bottom) / 2 };
+        ClientToScreen(hwnd, &mut c);
+        Some(RECT { left: c.x, top: c.y, right: c.x + 1, bottom: c.y + 1 })
+    }
+}
+
+/// When the cursor's confinement was last checked (µs, `super::now`).
+static CLIP_CHECKED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Puts the captured cursor back in the window if it is not confined there
+/// any more, at most every 50 ms and only while the window is in front:
+/// `set_capture` confines it once, and Windows drops a confinement
+/// whenever another window takes the front even for a moment (a
+/// notification, an overlay), or the window moves or changes size. The
+/// hidden cursor then went where the mouse took it, and clicks landed on
+/// the windows behind the game.
+#[cfg(windows)]
+fn keep_clipped(hwnd: windows_sys::Win32::Foundation::HWND, force: bool) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetForegroundWindow};
+    if !CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = super::now();
+    if !force && now.saturating_sub(CLIP_CHECKED_AT.load(Ordering::Relaxed)) < 50_000 {
+        return;
+    }
+    CLIP_CHECKED_AT.store(now, Ordering::Relaxed);
+    // SAFETY: plain calls with local out values.
+    unsafe {
+        if GetForegroundWindow() != hwnd {
+            return;
+        }
+        let Some(want) = centre_clip(hwnd) else { return };
+        let mut now_clip = RECT::default();
+        let same = GetClipCursor(&mut now_clip) != 0
+            && (now_clip.left, now_clip.top, now_clip.right, now_clip.bottom)
+                == (want.left, want.top, want.right, want.bottom);
+        if !same {
+            clip_cursor_to_client_center(hwnd);
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -2113,10 +2217,8 @@ pub fn handle_window_message(
     }
 
     match message {
-        wm::WM_SIZE | wm::WM_MOVE => {
-            if CAPTURED.load(Ordering::Relaxed) {
-                clip_cursor_to_client_center(hwnd);
-            }
+        wm::WM_MOVE | wm::WM_SIZE | wm::WM_WINDOWPOSCHANGED | wm::WM_DISPLAYCHANGE => {
+            keep_clipped(hwnd, true);
             false
         }
         wm::WM_KILLFOCUS => {
@@ -2143,7 +2245,7 @@ pub fn handle_window_message(
                 set_capture(hwnd, true);
                 return true;
             }
-            MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
+            button_down(MB_LEFT);
             false
         }
         wm::WM_LBUTTONUP => {
@@ -2151,7 +2253,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_RBUTTONDOWN => {
-            MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
+            button_down(MB_RIGHT);
             false
         }
         wm::WM_RBUTTONUP => {
@@ -2163,7 +2265,7 @@ pub fn handle_window_message(
                 REBIND_MOUSE_VK.store(0x04, Ordering::Relaxed);
                 return true;
             }
-            MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
+            button_down(MB_MIDDLE);
             false
         }
         wm::WM_MBUTTONUP => {
@@ -2182,9 +2284,9 @@ pub fn handle_window_message(
                 }
             }
             if hi == 1 {
-                MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
+                button_down(MB_X1);
             } else if hi == 2 {
-                MOUSE_BUTTONS.fetch_or(MB_X2, Ordering::Relaxed);
+                button_down(MB_X2);
             }
             false
         }
@@ -2252,6 +2354,7 @@ pub fn handle_window_message(
             if !CAPTURED.load(Ordering::Relaxed) {
                 return false;
             }
+            keep_clipped(hwnd, false);
             let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
             let mut size = size_of::<RAWINPUT>() as u32;
             let got = unsafe {
@@ -2632,6 +2735,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
     let mb = if captured {
+        #[cfg(windows)]
+        release_buttons_let_go();
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
@@ -2800,6 +2905,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         };
         (left_x, left_y) = walk_stick(left_x, left_y, scale);
     }
+    // Movement keys eased like a thumbstick on foot (the car-stealing
+    // minigame's WASD + mouse turns needs a stick that moves, not one that
+    // jumps between eight directions); as they are in vehicles, flying and
+    // the left stick drag.
+    if driving || flying || flight_mouse || left_drag.is_some() {
+        LEFT_EASED_AT.store(0, Ordering::Relaxed);
+    } else {
+        (left_x, left_y) = eased_left(normalize_unit_circle(left_x, left_y), super::now());
+    }
     if let Some(l) = left_drag {
         (left_x, left_y) = l;
     }
@@ -2813,6 +2927,48 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         right_x: rx,
         right_y: ry,
     }
+}
+
+/// The left stick on foot as the movement keys last left it, and when (µs,
+/// `super::now`; 0: start again from the keys).
+static LEFT_EASED: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+static LEFT_EASED_AT: AtomicU64 = AtomicU64::new(0);
+/// The time constant of [`eased_left`]: about 0.2 s to turn a quarter.
+const LEFT_EASE_US: f32 = 70_000.0;
+
+/// The left stick on foot, eased toward where the movement keys point
+/// (`target`): its direction turns along the shorter arc and its length
+/// follows, so rolling W, W+D, D sweeps the stick through every angle
+/// between instead of jumping in eighths. Minigames that ask for both
+/// sticks at once (the mouse is the right one), such as breaking into a
+/// car, need the left one to move like a stick.
+fn eased_left(target: (f32, f32), now: u64) -> (f32, f32) {
+    use std::f32::consts::{PI, TAU};
+    let last = LEFT_EASED_AT.swap(now.max(1), Ordering::Relaxed);
+    let was = (
+        f32::from_bits(LEFT_EASED[0].load(Ordering::Relaxed)),
+        f32::from_bits(LEFT_EASED[1].load(Ordering::Relaxed)),
+    );
+    let dt = now.saturating_sub(last) as f32;
+    // (A first read, or none for a quarter second: the keys as they are.)
+    let (to_len, was_len) = (target.0.hypot(target.1), was.0.hypot(was.1));
+    // (Keys let go: back to the middle twice as fast, so walking stops short.)
+    let ease = if to_len > 0.0 { LEFT_EASE_US } else { LEFT_EASE_US / 2.0 };
+    let k = if last == 0 || dt > 250_000.0 { 1.0 } else { 1.0 - (-dt / ease).exp() };
+    let mut out = if to_len > 0.0 && was_len > 0.05 {
+        let (from, to) = (was.1.atan2(was.0), target.1.atan2(target.0));
+        let turn = (to - from + PI).rem_euclid(TAU) - PI;
+        let (angle, len) = (from + turn * k, was_len + (to_len - was_len) * k);
+        (len * angle.cos(), len * angle.sin())
+    } else {
+        (was.0 + (target.0 - was.0) * k, was.1 + (target.1 - was.1) * k)
+    };
+    if (out.0 - target.0).abs() < 0.01 && (out.1 - target.1).abs() < 0.01 {
+        out = target;
+    }
+    LEFT_EASED[0].store(out.0.to_bits(), Ordering::Relaxed);
+    LEFT_EASED[1].store(out.1.to_bits(), Ordering::Relaxed);
+    out
 }
 
 #[cfg(test)]
