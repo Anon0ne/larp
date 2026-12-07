@@ -615,6 +615,41 @@ const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
 #[cfg(feature = "diagnostics")]
 static SHAPES_NUMBERED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// A sample of the shapes as they are numbered (diagnostics builds): at
+/// each power of two from 1024 and every 50,000th, shape `at` and the one
+/// numbered before it, with the words where the two differ, to see what in
+/// a placed view's description changes so often that the shapes keep
+/// growing (#566: 1.7 million in ten minutes, where they were meant to be
+/// as many as the title has kinds of textures and sizes of buffers).
+#[cfg(feature = "diagnostics")]
+fn say_shape(at: usize) {
+    if at == 0 || !((at >= 1024 && at.is_power_of_two()) || at.is_multiple_of(50_000)) {
+        return;
+    }
+    let (Some(now), Some(before)) = (shape_at(at), shape_at(at - 1)) else { return };
+    let words = |s: &Shape| {
+        s.1.iter().chain(s.2.iter()).map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")
+    };
+    let differ: Vec<String> = now
+        .1
+        .iter()
+        .chain(now.2.iter())
+        .zip(before.1.iter().chain(before.2.iter()))
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, _)| if i < 14 { format!("resource[{i}]") } else { format!("view[{}]", if i - 14 < 10 { i - 14 } else { i - 12 }) })
+        .collect();
+    tracing::info!(
+        number = at,
+        unordered = now.0,
+        unordered_before = before.0,
+        differ = %differ.join(","),
+        "placed views' shapes: a sample (resource words 0-13, then view words 0-9 and 12-15): {} | before it: {}",
+        words(now),
+        words(before)
+    );
+}
+
 /// The report's line (diagnostics builds).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn shapes_line(frames: f64) {
@@ -836,6 +871,18 @@ impl Views {
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
         SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
+        #[cfg(feature = "diagnostics")]
+        say_shape(at);
+        // (#566: each power of two from 2^16, and the last.)
+        if self.shapes == SHAPES {
+            tracing::warn!(
+                shapes = self.shapes,
+                "placed views' shapes full: from now on each new view of placed memory is a table entry, kept for the \
+                 session under the views' lock (memory grows, recording threads wait)"
+            );
+        } else if self.shapes >= 1 << 16 && self.shapes.is_power_of_two() {
+            tracing::info!(shapes = self.shapes, of = SHAPES, "placed views' shapes numbered so far");
+        }
         Some(at as u32)
     }
 
