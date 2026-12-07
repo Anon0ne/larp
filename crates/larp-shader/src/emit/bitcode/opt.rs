@@ -2144,7 +2144,11 @@ impl Module {
                 if fully_safe {
                     repl[i as usize] = Some(f_v);
                     changed = true;
-                } else if let GuardKind::Both(cmp_a, cmp_b) = guard {
+                } else if let GuardKind::Both(cmp_a, cmp_b) = guard
+                    && ba.is_finite() && bb.is_finite()
+                {
+                    // With a possibly infinite operand, narrowing this to
+                    // (a == 0 ? 0 : a * b) can produce NaN on hardware.
                     if !a_zero_danger {
                         self.insts[i as usize].op = Op::Select(cmp_b, t_v, f_v);
                         changed = true;
@@ -2689,7 +2693,7 @@ mod tests {
     }
 
     #[test]
-    fn finite_mul_narrows_one_sided_guard_for_finite_times_unknown() {
+    fn finite_mul_keeps_both_zero_checks_for_finite_times_unknown() {
         let (mut m, b, f32t, i32t) = mk_fm_module();
         let u0 = emit_unknown_f32(&mut m, b, f32t, "u0");
         let u1 = emit_unknown_f32(&mut m, b, f32t, "u1");
@@ -2707,7 +2711,7 @@ mod tests {
             .flat_map(|blk| &blk.body)
             .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Or, ..)))
             .count();
-        assert_eq!(or_count, 0);
+        assert_eq!(or_count, 1);
     }
 
     #[test]

@@ -1554,7 +1554,7 @@ mod gpu {
 
         for (name, body, expect_smaller) in [
             ("both_saturate", s1, true),
-            ("one_sided_mad", s2, true),
+            ("one_sided_mad", s2, false),
             ("unknown_unknown", s3, false),
             ("phi_merge", s4, false),
         ] {
