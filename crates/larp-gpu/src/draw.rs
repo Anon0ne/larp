@@ -1425,6 +1425,41 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
     u32::try_from(heap.end().saturating_sub(table).div_ceil(32)).unwrap_or(u32::MAX)
 }
 
+/// A list's record snapshots ([`Built`]'s `records`) made ready for a
+/// build that does not carry from the list before: one empty snapshot per
+/// entry for a transient table (`layout` other than 0), whose next fill may
+/// carry from them, and none for a persistent table (layout 0), which never
+/// carries. `clear` keeps the room the vector has; a persistent table's
+/// list never made any ([`State::persistent`] takes its lists from
+/// [`State::built_pool`], which holds only persistent tables' lists).
+fn ready_records(records: &mut Vec<Option<[u64; 4]>>, layout: u64, entries: usize) {
+    records.clear();
+    if layout != 0 {
+        records.resize(entries, None);
+    }
+}
+
+/// Whether an entry keeps the word of the list before: only in a build from
+/// it (`from_before`) where the entry's record, `read` now, is the one in
+/// its snapshot `saved`. Otherwise the snapshot takes the record read now,
+/// for the next fill. With no snapshot (a persistent table's list keeps
+/// none, [`ready_records`]) the record is not read at all.
+fn same_record(
+    saved: Option<&mut Option<[u64; 4]>>,
+    from_before: bool,
+    read: impl FnOnce() -> Option<[u64; 4]>,
+) -> bool {
+    let Some(saved) = saved else {
+        return false;
+    };
+    let record = read();
+    if from_before && record.is_some() && *saved == record {
+        return true;
+    }
+    *saved = record;
+    false
+}
+
 /// A table's constant view of `size` bytes at `address` inside a piece
 /// (`crate::pieces`), not on 256 bytes of its buffer: where no program was
 /// declared to write the piece, its bytes are its system copy's, read into
@@ -5480,11 +5515,7 @@ impl State {
                 built.words.resize(count.max(1) as usize, host.title_null());
                 built.at.clear();
                 built.at.resize(built.words.len(), 0);
-                built.records.clear();
-                // Only transient fills carry records into the next build.
-                if layout != 0 {
-                    built.records.resize(built.entries.len(), None);
-                }
+                ready_records(&mut built.records, layout, built.entries.len());
             }
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
@@ -5504,16 +5535,11 @@ impl State {
                 let slot = k as TableSlot;
                 // The entry of the list before, if its word was found from
                 // this very record. Persistent tables keep no snapshots.
-                let before = built.records.get_mut(i).and_then(|saved| {
+                let before = same_record(built.records.get_mut(i), from_before, || {
                     // SAFETY: an entry of the table in the view heap, 32 bytes.
-                    let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
-                    if from_before && record.is_some() && *saved == record {
-                        Some(built.before[i])
-                    } else {
-                        *saved = record;
-                        None
-                    }
-                });
+                    title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() })
+                })
+                .then(|| built.before[i]);
                 // The slots named by their bytes' place are in the entries' order.
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
@@ -7594,5 +7620,56 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    /// The entries of the persistent tables a flight trace rebuilt, on
+    /// average (#2117).
+    const PERSISTENT_ENTRIES: usize = 131;
+
+    #[test]
+    fn a_persistent_tables_rebuild_makes_reads_and_writes_no_snapshots() {
+        let mut records = Vec::new();
+        ready_records(&mut records, 0, PERSISTENT_ENTRIES);
+        assert!(records.is_empty());
+        assert_eq!(records.capacity(), 0, "no room is made for snapshots");
+        let reads = std::cell::Cell::new(0);
+        for i in 0..PERSISTENT_ENTRIES {
+            let kept = same_record(records.get_mut(i), true, || {
+                reads.set(reads.get() + 1);
+                Some([i as u64; 4])
+            });
+            assert!(!kept, "a persistent table carries nothing");
+        }
+        assert_eq!(reads.get(), 0, "no record is read for a snapshot");
+        assert!(records.is_empty(), "no snapshot is written");
+    }
+
+    #[test]
+    fn a_transient_table_after_a_persistent_one_still_takes_and_carries_snapshots() {
+        let mut records = Vec::new();
+        ready_records(&mut records, 0, PERSISTENT_ENTRIES);
+        // The first fill of a transient layout: one snapshot per entry,
+        // each the record read, none carried.
+        let fill = [[1; 4], [2; 4], [3; 4]];
+        ready_records(&mut records, 7, fill.len());
+        assert_eq!(records, vec![None; fill.len()]);
+        let reads = std::cell::Cell::new(0);
+        for (i, record) in fill.into_iter().enumerate() {
+            assert!(!same_record(records.get_mut(i), false, || {
+                reads.set(reads.get() + 1);
+                Some(record)
+            }));
+        }
+        assert_eq!(reads.get(), fill.len());
+        assert_eq!(records, fill.map(Some).to_vec());
+        // The next fill, built from it: the same record carries, another is
+        // taken anew and its snapshot follows it, and an entry past the
+        // heap's end (no record) never carries.
+        assert!(same_record(records.get_mut(0), true, || Some([1; 4])));
+        assert!(!same_record(records.get_mut(1), true, || Some([9; 4])));
+        assert_eq!(records[1], Some([9; 4]));
+        assert!(!same_record(records.get_mut(2), true, || None));
+        assert_eq!(records[2], None);
+        assert!(!same_record(records.get_mut(2), true, || None), "no record, no carry");
     }
 }
