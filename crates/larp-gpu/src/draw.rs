@@ -7746,6 +7746,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
 mod slot_table_tests {
     use super::SlotTable;
 
