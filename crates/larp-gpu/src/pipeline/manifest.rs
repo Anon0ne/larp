@@ -49,7 +49,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 19] = [
+const RUNTIME_ONLY: [&str; 20] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -64,6 +64,7 @@ const RUNTIME_ONLY: [&str; 19] = [
     "LARP_CARD_TIMES",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
+    "LARP_SMOOTH_MOVEMENT",
     "LARP_WARM_MANIFEST",
     "LARP_STALL_S",
     "LARP_STACKS",
@@ -673,10 +674,10 @@ mod tests {
     }
 
     #[test]
-    fn changing_tracy_settings_reuses_the_warm_manifest() {
+    fn changing_tracy_or_movement_settings_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10")] {
+        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_SMOOTH_MOVEMENT", "1")] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())

@@ -3785,6 +3785,15 @@ mod tests {
     }
 
     #[test]
+    fn smooth_movement_does_not_change_the_inferred_binding_profile() {
+        let modern = parse_ini_text("profile = modern\nsmooth_movement = 1\n");
+        assert_eq!(infer_profile(&modern), Profile::Modern);
+        let mut classic = preset_entries(Profile::Classic);
+        classic.insert("smooth_movement".into(), "1".into());
+        assert_eq!(infer_profile(&classic), Profile::Classic);
+    }
+
+    #[test]
     fn profile_of_a_file_without_the_key_keeps_existing_files_working() {
         let mut text = "sensitivity = 2.0\n".to_owned();
         let mut entries = parse_ini_text(&text);
