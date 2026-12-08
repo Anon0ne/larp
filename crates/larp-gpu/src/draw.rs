@@ -5542,9 +5542,7 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
-            built.reset_owing();
-            for i in 0..built.entries.len() {
-                let e = built.entries[i];
+            built.rebuild_entries(|built, i, e| {
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
@@ -5571,12 +5569,11 @@ impl State {
                             Lasts::Opening if opened => old | OWED,
                             _ => old,
                         };
-                        built.set_entry(i, carried_entry);
                         if was_bytes {
                             built.bytes.push(slot);
                         }
                         carried += 1;
-                        continue;
+                        return Some(carried_entry);
                     }
                     // A single slot of the list's own with a view of the
                     // record: taken again for the same record, as at a walk
@@ -5600,8 +5597,8 @@ impl State {
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
-                built.set_entry(i, walked(e, &entry));
-            }
+                Some(walked(e, &entry))
+            })?;
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
@@ -7159,6 +7156,39 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
+    /// Resolves each entry once. A failed build stays invalid and a retry
+    /// starts its pending-work accounting again from zero.
+    #[inline]
+    fn rebuild_entries(&mut self, mut resolve: impl FnMut(&mut Self, usize, u32) -> Option<u32>) -> Option<()> {
+        debug_assert!(!self.made);
+        let word_count = self.words.len();
+        self.reset_owing();
+        for i in 0..self.entries.len() {
+            let entry = self.entries[i];
+            let entry = resolve(self, i, entry)?;
+            debug_assert_eq!(self.words.len(), word_count);
+            self.set_entry(i, entry);
+        }
+        #[cfg(debug_assertions)]
+        self.assert_owing_matches_rescan();
+        Some(())
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_owing_matches_rescan(&self) {
+        let mut owing = vec![0; self.words.len().div_ceil(64)];
+        let mut owed = 0;
+        for &entry in &self.entries {
+            if entry & OWED != 0 {
+                let slot = (entry & crate::tablefill::INDEX) as usize;
+                owing[slot / 64] |= 1 << (slot % 64);
+                owed += 1;
+            }
+        }
+        debug_assert_eq!(self.owed, owed);
+        debug_assert_eq!(self.owing, owing);
+    }
+
     fn reset_owing(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
@@ -7818,21 +7848,36 @@ mod tests {
 
     #[test]
     fn rebuilding_records_pending_work_by_slot_and_counts_each_entry() {
-        let mut built = Built { words: vec![0; 131], entries: vec![0; 4], ..Default::default() };
-        built.reset_owing();
-        // Layout order can differ from slot order. Two entries can name the same slot.
-        for (i, e) in [130 | OWED, 64, 1 | OWED, 1 | OWED].into_iter().enumerate() {
-            built.set_entry(i, e);
-        }
-        assert_eq!(built.entries, [130 | OWED, 64, 1 | OWED, 1 | OWED]);
+        let mut built = Built { words: vec![0; 131], entries: vec![130, 64, 1, 1], ..Default::default() };
+        let mut walked_slots = Vec::new();
+        built
+            .rebuild_entries(|_, i, entry| {
+                // Carried entries bypass the walk. They still count, including
+                // when their slot is also named by an entry that was walked.
+                if matches!(i, 0 | 2) {
+                    return Some(entry | OWED);
+                }
+                walked_slots.push(entry);
+                Some(walked(entry, &Entry { word: 0, owed: i == 3, lasts: Lasts::List, own: Own::None }))
+            })
+            .unwrap();
+        assert_eq!(walked_slots, [64, 1]);
+        let list = (Lasts::List as u32) << LASTS_SHIFT;
+        assert_eq!(built.entries, [130 | OWED, 64 | list, 1 | OWED, 1 | list | OWED]);
         assert_eq!(built.owed, 3);
         assert_eq!(built.owing, [2, 0, 4]);
 
-        // A later build starts from scratch, including after a partial build.
+        // A later error leaves the table invalid. Retry using an entry that
+        // owes nothing to check that the partial accounting was reset.
+        assert!(built.rebuild_entries(|_, i, entry| (i == 0).then_some(entry | OWED)).is_none());
+        assert!(!built.made);
+        built.rebuild_entries(|_, _, entry| Some(entry & crate::tablefill::INDEX)).unwrap();
+        assert_eq!(built.owed, 0);
+        assert_eq!(built.owing, [0, 0, 0]);
         built.words.truncate(2);
-        built.entries.truncate(1);
-        built.reset_owing();
-        built.set_entry(0, 1);
+        built.entries.clear();
+        built.entries.push(1);
+        built.rebuild_entries(|_, _, entry| Some(entry)).unwrap();
         assert_eq!(built.owed, 0);
         assert_eq!(built.owing, [0]);
     }
