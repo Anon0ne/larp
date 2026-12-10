@@ -36,8 +36,12 @@ The lighting run had about 67% more bind calls per frame. The workload and GPU c
 | [#1902](https://github.com/larpcity/larp/pull/1902) | Reuse frame-generation queue capacity and preserve the per-picture late and dropped counts. |
 | [#1891](https://github.com/larpcity/larp/pull/1891) | Opt-in on-foot movement easing, bypassed for vehicle and flight controls. |
 | [#1890](https://github.com/larpcity/larp/pull/1890) | Restore the mouse clip when Windows drops it. Keeps current upstream raw-input handling. |
+| [#1889](https://github.com/larpcity/larp/pull/1889) | Release mouse buttons when Windows misses the up message. Uses the [#3527](https://github.com/larpcity/larp/pull/3527) successor with a generation check so a new click is preserved. |
+| [#2117](https://github.com/larpcity/larp/pull/2117) | Skip descriptor snapshots on persistent table rebuilds while keeping #2891's pending-work bookkeeping. The original microbenchmark measured the snapshot loop. Gameplay impact is still open. |
 
 The upstream base also includes the F9 slow-frame calculation [#1903](https://github.com/larpcity/larp/pull/1903), Tracy-compatible warm pipeline manifests [#2667](https://github.com/larpcity/larp/pull/2667), and PresentMon fallback hitch accounting [#2847](https://github.com/larpcity/larp/pull/2847).
+
+The older [#1887](https://github.com/larpcity/larp/pull/1887) and [#2142](https://github.com/larpcity/larp/pull/2142) were multi-change integration snapshots. This branch uses the individual patches and their current equivalents listed above.
 
 ## Roadmap to native 60 FPS
 
