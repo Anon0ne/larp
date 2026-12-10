@@ -2240,7 +2240,7 @@ mod tests {
             masks.push((i, !redundant || shared));
         }
         m.terminate(block, Term::Ret);
-        m.drop_dead();
+        m.optimise(DEAD);
         for (i, kept) in masks {
             assert_eq!(m.blocks[block].body.contains(&i), kept);
         }
