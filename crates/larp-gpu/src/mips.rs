@@ -1836,10 +1836,13 @@ fn trim_store_for_submission(
     frame: impl FnOnce() -> u64,
     trim: impl FnOnce(&mut Store),
 ) {
+    let wait = larp_tracy::zone_fine!("mips: acquire store for submission");
     let mut mips = mips.lock().unwrap_or_else(|e| e.into_inner());
+    drop(wait);
     // The frame may have advanced while we waited for the store.
     let checked = frame() + 1;
     if trimmed.load(Relaxed) < checked {
+        let _zone = larp_tracy::zone_fine!("mips: trim retained textures for submission");
         trim(&mut mips.get_or_insert_with(Mips::default).store);
         trimmed.store(checked, Relaxed);
     }
