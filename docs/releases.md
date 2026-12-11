@@ -68,3 +68,29 @@ sha256sum the-file.zip
 ```
 
 A matching hash proves the file is byte-identical to the published asset; it does not prove the build is free of bugs or malware.
+
+### Verifying an Actions-built Windows prerelease
+
+Tags such as `v1.3.1-source-build.1` identify Windows x64 prereleases built
+by `.github/workflows/windows-source-release.yml`. The Windows ZIP
+contains the runner and replacement shaders for an existing installation.
+The accompanying source ZIP comes from the same Git commit. Existing
+FULL and UPDATE channels have their own packaging and naming.
+
+For each ZIP, set the variables below to the tag, the full commit SHA shown
+on GitHub for that tag, and the downloaded filename. Use this command with
+the repository you trust.
+
+```bash
+gh attestation verify "$asset" --repo larpcity/larp \
+  --signer-workflow larpcity/larp/.github/workflows/windows-source-release.yml \
+  --source-ref "refs/tags/$tag" --source-digest "$commit" --deny-self-hosted-runners
+```
+
+Maintainers should restrict creation of these tags to trusted release
+publishers, protect changes to the workflow, and enable immutable releases
+before adoption. The workflow publishes automatically for tags pointing to
+commits in the default branch's history. Other tags in this channel produce
+attested Actions artifacts for validation. GitHub's release attestation
+verifies the published assets. The build attestation above additionally
+identifies the workflow and commit that produced them.
