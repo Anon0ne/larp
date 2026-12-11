@@ -1,0 +1,151 @@
+name: Attested Windows source release
+
+on:
+  push:
+    tags:
+      - 'v*-source-build.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: source-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build and package the tagged source
+        shell: pwsh
+        env:
+          LARP_COMMIT: ${{ github.sha }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+-source-build\.[0-9]+$') {
+            throw "Invalid source build tag: $tag"
+          }
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) {
+            throw 'The checkout does not match the tagged commit.'
+          }
+          rustup toolchain install
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p larp
+          & target/x86_64-pc-windows-msvc/release/larp.exe --version
+
+          $package = Join-Path $env:RUNNER_TEMP 'Larp'
+          $archives = Join-Path $env:RUNNER_TEMP 'release-zips'
+          New-Item -ItemType Directory -Path "$package/bin", $archives | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/larp.exe "$package/bin/"
+          if (!(Get-ChildItem target/shader-replace -Filter '*.dxil' -File)) {
+            throw 'No compiled replacement shaders were produced.'
+          }
+          Copy-Item -Recurse target/shader-replace "$package/bin/"
+          Copy-Item LICENSE "$package/"
+          @("Tag: $tag", "Commit: $env:GITHUB_SHA") | Set-Content "$package/BUILD.txt" -Encoding utf8
+          Compress-Archive -Path $package -DestinationPath "$archives/larp-$tag-windows-x64.zip"
+          git archive --format=zip --prefix=larp/ -o "$archives/larp-$tag-source.zip" $env:GITHUB_SHA
+
+      - name: Upload the exact ZIP files for attestation
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source-release-zips
+          path: ${{ runner.temp }}/release-zips/*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  attest:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: release-zips
+
+      - name: Attest both ZIPs
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release-zips/larp-${{ github.ref_name }}-windows-x64.zip
+            release-zips/larp-${{ github.ref_name }}-source.zip
+
+  publish:
+    needs: [build, attest]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - name: Check the tag against the default branch
+        id: trust
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$DEFAULT_BRANCH...${GITHUB_SHA}" --jq .status)
+          case "$status" in
+            behind|identical) echo 'publish=true' >> "$GITHUB_OUTPUT" ;;
+            *) echo 'Build validation only. This commit is outside the default branch history.' ;;
+          esac
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.trust.outputs.publish == 'true'
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: release-zips
+
+      - name: Verify and publish the generated prerelease
+        if: steps.trust.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          archives=(
+            "release-zips/larp-$GITHUB_REF_NAME-windows-x64.zip"
+            "release-zips/larp-$GITHUB_REF_NAME-source.zip"
+          )
+          for archive in "${archives[@]}"; do
+            gh attestation verify "$archive" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/windows-source-release.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
+          encoded_ref=$(jq -rn --arg ref "$GITHUB_REF" '$ref | @uri')
+          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$encoded_ref" --jq .sha)
+          if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+            echo 'The release tag moved after the build.' >&2
+            exit 1
+          fi
+          notes="Built from $GITHUB_SHA in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID.
+          The Windows ZIP contains the source-built runner and replacement shaders. Use it with an existing Windows installation.
+          Verify both ZIPs using the build attestation instructions in docs/releases.md."
+          gh release create "$GITHUB_REF_NAME" "${archives[@]}" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --prerelease --latest=false --notes "$notes"
+          expected=$(
+            for archive in "${archives[@]}"; do
+              digest=$(sha256sum "$archive" | cut -d ' ' -f 1)
+              printf 'sha256:%s  %s\n' "$digest" "${archive##*/}"
+            done | sort
+          )
+          uploaded=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '[.assets[] | "\(.digest)  \(.name)"] | sort | .[]')
+          if [[ "$uploaded" != "$expected" ]]; then
+            echo 'Draft assets differ from the two attested ZIPs.' >&2
+            exit 1
+          fi
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
